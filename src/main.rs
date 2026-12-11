@@ -29,24 +29,31 @@ enum Command {
         /// 采样间隔（秒），60 时对齐整分钟
         #[arg(long, default_value_t = 60)]
         interval: u64,
+        /// 数据库路径，默认与可执行文件同目录的 memlist.db
         #[arg(long)]
         db: Option<PathBuf>,
     },
     /// 查看最近 N 条记录
     Status {
-        #[arg(short, long, default_value_t = 20)]
+        /// 显示的记录条数
+        #[arg(short, long = "lines", default_value_t = 20)]
         n: usize,
+        /// 数据库路径，默认与可执行文件同目录的 memlist.db
         #[arg(long)]
         db: Option<PathBuf>,
     },
     /// 导出指定时间范围的 CSV
     Export {
+        /// 起始时间，YYYY-MM-DD 或 unix 秒
         #[arg(long)]
         from: String,
+        /// 结束时间，YYYY-MM-DD 或 unix 秒
         #[arg(long)]
         to: String,
+        /// 输出 CSV 文件路径
         #[arg(short, long)]
         out: PathBuf,
+        /// 数据库路径，默认与可执行文件同目录的 memlist.db
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -55,6 +62,7 @@ enum Command {
         /// 保留最近 N 天
         #[arg(long, default_value_t = 90)]
         retain_days: u64,
+        /// 数据库路径，默认与可执行文件同目录的 memlist.db
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -63,6 +71,7 @@ enum Command {
         /// 采样间隔（秒），默认 60
         #[arg(long, default_value_t = 60)]
         interval: u64,
+        /// 数据库路径，默认与可执行文件同目录的 memlist.db
         #[arg(long)]
         db: Option<PathBuf>,
     },
