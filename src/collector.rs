@@ -41,9 +41,7 @@ impl Collector {
         self.disks.refresh(true);
         self.networks.refresh(true);
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)?
-            .as_secs() as i64;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
         let at = Instant::now();
         let elapsed = self
             .prev_at
@@ -67,7 +65,10 @@ impl Collector {
         }
 
         let (disk_read_bps, disk_write_bps) = match self.prev_disk {
-            Some((pr, pw)) => (rate(disk_read, pr, seconds), rate(disk_written, pw, seconds)),
+            Some((pr, pw)) => (
+                rate(disk_read, pr, seconds),
+                rate(disk_written, pw, seconds),
+            ),
             None => (0.0, 0.0),
         };
         let (net_rx_bps, net_tx_bps) = match self.prev_net {

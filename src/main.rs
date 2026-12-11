@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use collector::Collector;
@@ -173,10 +173,10 @@ fn export(from: &str, to: &str, out: &Path, db: Option<PathBuf>) -> Result<()> {
     let store = Store::open(&path)?;
     let start = parse_boundary(from, false)?;
     let end = parse_boundary(to, true)?;
-    if let Some(parent) = out.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
     let mut file = fs::File::create(out)?;
     let n = store.export_csv(start, end, &mut file)?;
@@ -203,10 +203,16 @@ fn install(db: Option<PathBuf>) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        let mut args = vec![format!("<string>{exe}</string>"), "<string>run</string>".to_string()];
+        let mut args = vec![
+            format!("<string>{exe}</string>"),
+            "<string>run</string>".to_string(),
+        ];
         if let Some(p) = db {
             args.push("<string>--db</string>".to_string());
-            args.push(format!("<string>{}</string>", xml_escape(&p.to_string_lossy())));
+            args.push(format!(
+                "<string>{}</string>",
+                xml_escape(&p.to_string_lossy())
+            ));
         }
         let program_args = args.join("\n        ");
         let home = std::env::var("HOME").context("HOME 未设置")?;
@@ -270,7 +276,10 @@ fn install(db: Option<PathBuf>) -> Result<()> {
         let target = dir.join("memlist-task.xml");
         fs::write(&target, xml)?;
         println!("已生成 {}", target.display());
-        println!("导入任务: schtasks /create /tn memlist /xml \"{}\" /f", target.display());
+        println!(
+            "导入任务: schtasks /create /tn memlist /xml \"{}\" /f",
+            target.display()
+        );
         println!("启动: schtasks /run /tn memlist");
         println!("停止: schtasks /end /tn memlist");
         println!("删除: schtasks /delete /tn memlist /f");
@@ -278,8 +287,12 @@ fn install(db: Option<PathBuf>) -> Result<()> {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        println!("# 保存到 ~/.config/systemd/user/memlist.service 后执行 systemctl --user enable --now memlist");
-        println!("[Unit]\nDescription=memlist resource monitor\n\n[Service]\nExecStart={exe} run\nRestart=always\n\n[Install]\nWantedBy=default.target");
+        println!(
+            "# 保存到 ~/.config/systemd/user/memlist.service 后执行 systemctl --user enable --now memlist"
+        );
+        println!(
+            "[Unit]\nDescription=memlist resource monitor\n\n[Service]\nExecStart={exe} run\nRestart=always\n\n[Install]\nWantedBy=default.target"
+        );
     }
     Ok(())
 }

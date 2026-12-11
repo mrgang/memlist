@@ -53,9 +53,21 @@ impl Store {
                  disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps, proc_count
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
-                s.ts, s.cpu_pct, s.cpu_cores as i64, s.mem_total as i64, s.mem_used as i64,
-                s.mem_pct, s.swap_total as i64, s.swap_used as i64, s.load1, s.load5, s.load15,
-                s.disk_read_bps, s.disk_write_bps, s.net_rx_bps, s.net_tx_bps,
+                s.ts,
+                s.cpu_pct,
+                s.cpu_cores as i64,
+                s.mem_total as i64,
+                s.mem_used as i64,
+                s.mem_pct,
+                s.swap_total as i64,
+                s.swap_used as i64,
+                s.load1,
+                s.load5,
+                s.load15,
+                s.disk_read_bps,
+                s.disk_write_bps,
+                s.net_rx_bps,
+                s.net_tx_bps,
                 s.proc_count as i64,
             ],
         )?;
@@ -79,7 +91,10 @@ impl Store {
     }
 
     pub fn export_csv<W: Write>(&self, from: i64, to: i64, out: &mut W) -> Result<usize> {
-        writeln!(out, "time,ts,cpu_pct,cpu_cores,mem_total,mem_used,mem_pct,swap_total,swap_used,load1,load5,load15,disk_read_bps,disk_write_bps,net_rx_bps,net_tx_bps,proc_count")?;
+        writeln!(
+            out,
+            "time,ts,cpu_pct,cpu_cores,mem_total,mem_used,mem_pct,swap_total,swap_used,load1,load5,load15,disk_read_bps,disk_write_bps,net_rx_bps,net_tx_bps,proc_count"
+        )?;
         let samples = self.range(from, to)?;
         for s in &samples {
             let time = s
@@ -89,9 +104,23 @@ impl Store {
             writeln!(
                 out,
                 "{},{},{:.2},{},{},{},{:.2},{},{},{},{},{},{:.0},{:.0},{:.0},{:.0},{}",
-                time, s.ts, s.cpu_pct, s.cpu_cores, s.mem_total, s.mem_used, s.mem_pct,
-                s.swap_total, s.swap_used, fmt_opt(s.load1), fmt_opt(s.load5), fmt_opt(s.load15),
-                s.disk_read_bps, s.disk_write_bps, s.net_rx_bps, s.net_tx_bps, s.proc_count,
+                time,
+                s.ts,
+                s.cpu_pct,
+                s.cpu_cores,
+                s.mem_total,
+                s.mem_used,
+                s.mem_pct,
+                s.swap_total,
+                s.swap_used,
+                fmt_opt(s.load1),
+                fmt_opt(s.load5),
+                fmt_opt(s.load15),
+                s.disk_read_bps,
+                s.disk_write_bps,
+                s.net_rx_bps,
+                s.net_tx_bps,
+                s.proc_count,
             )?;
         }
         Ok(samples.len())
