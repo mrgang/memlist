@@ -60,6 +60,9 @@ enum Command {
     },
     /// 生成后台自启配置（不自动加载）
     Install {
+        /// 采样间隔（秒），默认 60
+        #[arg(long, default_value_t = 60)]
+        interval: u64,
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -73,7 +76,7 @@ fn main() -> Result<()> {
         Command::Status { n, db } => status(n, db),
         Command::Export { from, to, out, db } => export(&from, &to, &out, db),
         Command::Clean { retain_days, db } => clean(retain_days, db),
-        Command::Install { db } => install(db),
+        Command::Install { interval, db } => install(interval, db),
     }
 }
 
@@ -197,7 +200,7 @@ fn clean(retain_days: u64, db: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn install(db: Option<PathBuf>) -> Result<()> {
+fn install(interval: u64, db: Option<PathBuf>) -> Result<()> {
     let exe_path = std::env::current_exe()?;
     let exe = exe_path.to_string_lossy().into_owned();
 
@@ -206,6 +209,8 @@ fn install(db: Option<PathBuf>) -> Result<()> {
         let mut args = vec![
             format!("<string>{exe}</string>"),
             "<string>run</string>".to_string(),
+            "<string>--interval</string>".to_string(),
+            format!("<string>{interval}</string>"),
         ];
         if let Some(p) = db {
             args.push("<string>--db</string>".to_string());
@@ -243,7 +248,7 @@ fn install(db: Option<PathBuf>) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        let mut arguments = String::from("run");
+        let mut arguments = format!("run --interval {interval}");
         if let Some(p) = db {
             arguments.push_str(&format!(" --db \"{}\"", p.to_string_lossy()));
         }
@@ -291,7 +296,7 @@ fn install(db: Option<PathBuf>) -> Result<()> {
             "# 保存到 ~/.config/systemd/user/memlist.service 后执行 systemctl --user enable --now memlist"
         );
         println!(
-            "[Unit]\nDescription=memlist resource monitor\n\n[Service]\nExecStart={exe} run\nRestart=always\n\n[Install]\nWantedBy=default.target"
+            "[Unit]\nDescription=memlist resource monitor\n\n[Service]\nExecStart={exe} run --interval {interval}\nRestart=always\n\n[Install]\nWantedBy=default.target"
         );
     }
     Ok(())
