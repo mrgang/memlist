@@ -292,11 +292,15 @@ fn install(interval: u64, db: Option<PathBuf>) -> Result<()> {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
+        let mut exec_start = format!("{exe} run --interval {interval}");
+        if let Some(p) = db {
+            exec_start.push_str(&format!(" --db {}", p.to_string_lossy()));
+        }
         println!(
             "# 保存到 ~/.config/systemd/user/memlist.service 后执行 systemctl --user enable --now memlist"
         );
         println!(
-            "[Unit]\nDescription=memlist resource monitor\n\n[Service]\nExecStart={exe} run --interval {interval}\nRestart=always\n\n[Install]\nWantedBy=default.target"
+            "[Unit]\nDescription=memlist resource monitor\n\n[Service]\nExecStart={exec_start}\nRestart=always\n\n[Install]\nWantedBy=default.target"
         );
     }
     Ok(())
@@ -338,6 +342,7 @@ fn mib(bytes: u64) -> String {
     format!("{:.0}M", bytes as f64 / 1024.0 / 1024.0)
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -358,6 +363,7 @@ mod tests {
         assert!(parse_boundary("nope", false).is_err());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn escape_plist_text() {
         assert_eq!(xml_escape("a&b<c>\"d\""), "a&amp;b&lt;c&gt;&quot;d&quot;");
