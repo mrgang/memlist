@@ -1,0 +1,355 @@
+mod collector;
+mod model;
+mod store;
+
+use anyhow::{Context, Result, bail};
+use chrono::{Local, NaiveDate};
+use clap::{Parser, Subcommand};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use collector::Collector;
+use store::Store;
+
+#[derive(Parser)]
+#[command(name = "memlist", version, about = "本地系统资源采样记录器")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 前台常驻采样，Ctrl+C 退出
+    Run {
+        /// 采样间隔（秒），60 时对齐整分钟
+        #[arg(long, default_value_t = 60)]
+        interval: u64,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// 查看最近 N 条记录
+    Status {
+        #[arg(short, long, default_value_t = 20)]
+        n: usize,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// 导出指定时间范围的 CSV
+    Export {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// 删除超过保留天数的旧记录
+    Clean {
+        /// 保留最近 N 天
+        #[arg(long, default_value_t = 90)]
+        retain_days: u64,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// 生成后台自启配置（不自动加载）
+    Install {
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+}
+
+fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let cli = Cli::parse();
+    match cli.cmd {
+        Command::Run { interval, db } => run(interval, db),
+        Command::Status { n, db } => status(n, db),
+        Command::Export { from, to, out, db } => export(&from, &to, &out, db),
+        Command::Clean { retain_days, db } => clean(retain_days, db),
+        Command::Install { db } => install(db),
+    }
+}
+
+fn db_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        return Ok(p);
+    }
+    let exe = std::env::current_exe().context("无法定位可执行文件")?;
+    let dir = exe.parent().context("可执行文件没有父目录")?;
+    Ok(dir.join("memlist.db"))
+}
+
+fn run(interval: u64, db: Option<PathBuf>) -> Result<()> {
+    let path = db_path(db)?;
+    let store = Store::open(&path)?;
+    let mut collector = Collector::new()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
+
+    let aligned = interval == 60;
+    log::info!("采样间隔 {}s，数据库 {}", interval, path.display());
+
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if aligned {
+            let wait = 60 - (unix_now() % 60);
+            sleep_until(Duration::from_secs(wait), &stop);
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let sample = collector.collect()?;
+        store.insert(&sample)?;
+        let t = sample
+            .local_time()
+            .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_default();
+        println!(
+            "{} cpu={:5.1}% mem={:5.1}% disk={:.0}/{:.0} B/s net={:.0}/{:.0} B/s procs={}",
+            t,
+            sample.cpu_pct,
+            sample.mem_pct,
+            sample.disk_read_bps,
+            sample.disk_write_bps,
+            sample.net_rx_bps,
+            sample.net_tx_bps,
+            sample.proc_count,
+        );
+
+        if !aligned {
+            sleep_until(Duration::from_secs(interval), &stop);
+        }
+    }
+    log::info!("已退出");
+    Ok(())
+}
+
+fn status(n: usize, db: Option<PathBuf>) -> Result<()> {
+    let path = db_path(db)?;
+    if !path.exists() {
+        bail!("数据库不存在: {}，先运行 memlist run", path.display());
+    }
+    let store = Store::open(&path)?;
+    let rows = store.latest(n)?;
+    println!(
+        "{:<19} {:>6} {:>6} {:>10} {:>13} {:>13} {:>6}",
+        "time", "cpu%", "mem%", "mem_M", "disk_r_B/s", "disk_w_B/s", "procs"
+    );
+    for s in rows {
+        let t = s
+            .local_time()
+            .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_default();
+        println!(
+            "{:<19} {:>6.1} {:>6.1} {:>10} {:>13.0} {:>13.0} {:>6}",
+            t,
+            s.cpu_pct,
+            s.mem_pct,
+            mib(s.mem_used),
+            s.disk_read_bps,
+            s.disk_write_bps,
+            s.proc_count,
+        );
+    }
+    Ok(())
+}
+
+fn export(from: &str, to: &str, out: &Path, db: Option<PathBuf>) -> Result<()> {
+    let path = db_path(db)?;
+    if !path.exists() {
+        bail!("数据库不存在: {}，先运行 memlist run", path.display());
+    }
+    let store = Store::open(&path)?;
+    let start = parse_boundary(from, false)?;
+    let end = parse_boundary(to, true)?;
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut file = fs::File::create(out)?;
+    let n = store.export_csv(start, end, &mut file)?;
+    file.flush()?;
+    println!("已导出 {} 条到 {}", n, out.display());
+    Ok(())
+}
+
+fn clean(retain_days: u64, db: Option<PathBuf>) -> Result<()> {
+    let path = db_path(db)?;
+    if !path.exists() {
+        bail!("数据库不存在: {}", path.display());
+    }
+    let store = Store::open(&path)?;
+    let cutoff = unix_now() as i64 - retain_days as i64 * 86400;
+    let n = store.purge_before(cutoff)?;
+    println!("已删除 {} 条早于 {} 天的记录", n, retain_days);
+    Ok(())
+}
+
+fn install(db: Option<PathBuf>) -> Result<()> {
+    let exe_path = std::env::current_exe()?;
+    let exe = exe_path.to_string_lossy().into_owned();
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut args = vec![format!("<string>{exe}</string>"), "<string>run</string>".to_string()];
+        if let Some(p) = db {
+            args.push("<string>--db</string>".to_string());
+            args.push(format!("<string>{}</string>", xml_escape(&p.to_string_lossy())));
+        }
+        let program_args = args.join("\n        ");
+        let home = std::env::var("HOME").context("HOME 未设置")?;
+        let agents = Path::new(&home).join("Library/LaunchAgents");
+        let logs = Path::new(&home).join("Library/Logs");
+        fs::create_dir_all(&agents)?;
+        fs::create_dir_all(&logs)?;
+        let plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\"><dict>\n  \
+             <key>Label</key><string>com.ligang.memlist</string>\n  \
+             <key>ProgramArguments</key>\n  <array>\n        {program_args}\n  </array>\n  \
+             <key>RunAtLoad</key><true/>\n  \
+             <key>KeepAlive</key><true/>\n  \
+             <key>StandardOutPath</key><string>{log}</string>\n  \
+             <key>StandardErrorPath</key><string>{errlog}</string>\n\
+             </dict></plist>\n",
+            log = logs.join("memlist.out.log").display(),
+            errlog = logs.join("memlist.err.log").display(),
+        );
+        let target = agents.join("com.ligang.memlist.plist");
+        fs::write(&target, plist)?;
+        println!("已生成 {}", target.display());
+        println!("加载: launchctl load {}", target.display());
+        println!("卸载: launchctl unload {}", target.display());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut arguments = String::from("run");
+        if let Some(p) = db {
+            arguments.push_str(&format!(" --db \"{}\"", p.to_string_lossy()));
+        }
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+  <RegistrationInfo>\n    <Description>memlist resource monitor</Description>\n  </RegistrationInfo>\n\
+  <Triggers>\n    <LogonTrigger><Enabled>true</Enabled></LogonTrigger>\n  </Triggers>\n\
+  <Principals>\n    <Principal id=\"Author\">\n      <LogonType>InteractiveToken</LogonType>\n      <RunLevel>LeastPrivilege</RunLevel>\n    </Principal>\n  </Principals>\n\
+  <Settings>\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n\
+    <Enabled>true</Enabled>\n\
+    <Hidden>false</Hidden>\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n\
+    <Priority>7</Priority>\n\
+    <RestartOnFailure>\n      <Interval>PT1M</Interval>\n      <Count>3</Count>\n    </RestartOnFailure>\n\
+  </Settings>\n\
+  <Actions Context=\"Author\">\n    <Exec>\n      <Command>{exe}</Command>\n      <Arguments>{args}</Arguments>\n    </Exec>\n  </Actions>\n\
+</Task>\n",
+            exe = xml_escape(&exe),
+            args = xml_escape(&arguments),
+        );
+        let dir = exe_path.parent().context("可执行文件没有父目录")?;
+        let target = dir.join("memlist-task.xml");
+        fs::write(&target, xml)?;
+        println!("已生成 {}", target.display());
+        println!("导入任务: schtasks /create /tn memlist /xml \"{}\" /f", target.display());
+        println!("启动: schtasks /run /tn memlist");
+        println!("停止: schtasks /end /tn memlist");
+        println!("删除: schtasks /delete /tn memlist /f");
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        println!("# 保存到 ~/.config/systemd/user/memlist.service 后执行 systemctl --user enable --now memlist");
+        println!("[Unit]\nDescription=memlist resource monitor\n\n[Service]\nExecStart={exe} run\nRestart=always\n\n[Install]\nWantedBy=default.target");
+    }
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn sleep_until(duration: Duration, stop: &AtomicBool) {
+    let mut left = duration;
+    while left > Duration::ZERO && !stop.load(Ordering::SeqCst) {
+        let step = left.min(Duration::from_millis(250));
+        std::thread::sleep(step);
+        left = left.saturating_sub(step);
+    }
+}
+
+fn parse_boundary(s: &str, end: bool) -> Result<i64> {
+    if let Ok(ts) = s.parse::<i64>() {
+        return Ok(ts);
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        let (h, m, sec) = if end { (23, 59, 59) } else { (0, 0, 0) };
+        let naive = date.and_hms_opt(h, m, sec).context("日期时间无效")?;
+        let local = naive
+            .and_local_timezone(Local)
+            .single()
+            .context("本地时间不唯一")?;
+        return Ok(local.timestamp());
+    }
+    bail!("时间格式不支持: {s}，请用 YYYY-MM-DD 或 unix 秒")
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.0}M", bytes as f64 / 1024.0 / 1024.0)
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_unix_and_date() {
+        assert_eq!(parse_boundary("1700000000", false).unwrap(), 1700000000);
+        let start = parse_boundary("2024-01-01", false).unwrap();
+        let end = parse_boundary("2024-01-01", true).unwrap();
+        assert_eq!(end - start, 86399);
+        assert!(parse_boundary("nope", false).is_err());
+    }
+
+    #[test]
+    fn escape_plist_text() {
+        assert_eq!(xml_escape("a&b<c>\"d\""), "a&amp;b&lt;c&gt;&quot;d&quot;");
+    }
+
+    #[test]
+    fn db_path_next_to_executable() {
+        let path = db_path(None).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(path.parent().unwrap(), exe.parent().unwrap());
+        assert_eq!(path.file_name().unwrap(), "memlist.db");
+    }
+}
