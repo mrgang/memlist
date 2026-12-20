@@ -41,7 +41,7 @@ pub fn discover_java_pids() -> Result<Vec<u32>> {
 }
 
 /// 采集指定 PID 的 JVM 状态。
-pub fn collect(ts: i64, pid: u32) -> Result<JvmSample> {
+pub fn collect(ts: i64, pid: u32, with_jcmd: bool) -> Result<JvmSample> {
     let mut sys = System::new()?;
     sys.refresh_processes(ProcessesToUpdate::All, true);
     let rss_bytes = sys
@@ -50,14 +50,18 @@ pub fn collect(ts: i64, pid: u32) -> Result<JvmSample> {
         .unwrap_or(0);
 
     let jstat = run_tool("jstat", &["-gc", &pid.to_string()], Duration::from_secs(5))?;
-    // jcmd 只是补充信息，JRE 环境没有它也不影响采样。
-    let heap_info = run_tool(
-        "jcmd",
-        &[&pid.to_string(), "GC.heap_info"],
-        Duration::from_secs(5),
-    )
-    .unwrap_or_else(|e| format!("(jcmd 不可用: {e:#})"));
-    let raw = format!("{jstat}--- GC.heap_info ---\n{heap_info}");
+    // jcmd 需要 attach JVM，默认不调用；只有显式开启才抓取补充信息。
+    let raw = if with_jcmd {
+        let heap_info = run_tool(
+            "jcmd",
+            &[&pid.to_string(), "GC.heap_info"],
+            Duration::from_secs(5),
+        )
+        .unwrap_or_else(|e| format!("(jcmd 不可用: {e:#})"));
+        format!("{jstat}--- GC.heap_info ---\n{heap_info}")
+    } else {
+        jstat.clone()
+    };
 
     parse_jstat_gc(&jstat, ts, pid, rss_bytes, raw)
 }

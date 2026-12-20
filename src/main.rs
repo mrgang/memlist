@@ -72,6 +72,9 @@ enum Command {
         /// 只采样一次就退出
         #[arg(long)]
         once: bool,
+        /// 额外执行 jcmd GC.heap_info（需 attach JVM，可能短暂停顿；默认关闭）
+        #[arg(long)]
+        jcmd: bool,
         /// 指定 Java 进程 PID，默认自动发现所有 java 进程
         #[arg(long)]
         pid: Option<u32>,
@@ -127,10 +130,11 @@ fn main() -> Result<()> {
         Command::Clean { retain_days, db } => clean(retain_days, db),
         Command::Jvm {
             once,
+            jcmd,
             pid,
             interval,
             db,
-        } => jvm(once, pid, interval, db),
+        } => jvm(once, jcmd, pid, interval, db),
         Command::JvmLog { n, db } => jvm_log(n, db),
         Command::JvmExport { from, to, out, db } => jvm_export(&from, &to, &out, db),
         Command::Install { interval, db } => install(interval, db),
@@ -257,7 +261,13 @@ fn clean(retain_days: u64, db: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn jvm(once: bool, pid: Option<u32>, interval: u64, db: Option<PathBuf>) -> Result<()> {
+fn jvm(
+    once: bool,
+    with_jcmd: bool,
+    pid: Option<u32>,
+    interval: u64,
+    db: Option<PathBuf>,
+) -> Result<()> {
     let path = db_path(db)?;
     let store = Store::open(&path)?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -282,7 +292,7 @@ fn jvm(once: bool, pid: Option<u32>, interval: u64, db: Option<PathBuf>) -> Resu
             log::warn!("未发现 java 进程");
         }
         for p in pids {
-            match jvm::collect(ts, p) {
+            match jvm::collect(ts, p, with_jcmd) {
                 Ok(s) => {
                     store.insert_jvm(&s)?;
                     println!(
