@@ -1,8 +1,10 @@
 use anyhow::Result;
 use rusqlite::{Connection, Row, params};
+use std::cell::Cell;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::jvm::JvmSample;
 use crate::model::Sample;
@@ -14,8 +16,12 @@ const COLUMNS: &str = "ts, cpu_pct, cpu_cores, mem_total, mem_used, mem_pct, \
 const JVM_COLUMNS: &str = "ts, pid, rss_bytes, young_used_k, old_used_k, old_cap_k, \
      meta_used_k, meta_cap_k, fgc, fgct, gct, raw";
 
+/// 至少每小时把 WAL 里的数据 checkpoint 回主库，避免只拷 .db 时数据滞后过久。
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(3600);
+
 pub struct Store {
     conn: Connection,
+    last_checkpoint: Cell<Instant>,
 }
 
 impl Store {
@@ -27,6 +33,7 @@ impl Store {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA busy_timeout=5000;
+             PRAGMA journal_size_limit=1048576;
              CREATE TABLE IF NOT EXISTS samples (
                  ts INTEGER PRIMARY KEY,
                  cpu_pct REAL NOT NULL,
@@ -62,7 +69,21 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_jvm_samples_ts ON jvm_samples(ts);",
         )?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            last_checkpoint: Cell::new(Instant::now()),
+        })
+    }
+
+    /// PASSIVE 不阻塞其它读写；失败只记日志，不影响采样。
+    fn maybe_checkpoint(&self) {
+        if self.last_checkpoint.get().elapsed() < CHECKPOINT_INTERVAL {
+            return;
+        }
+        if let Err(e) = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);") {
+            log::warn!("WAL checkpoint 失败: {e}");
+        }
+        self.last_checkpoint.set(Instant::now());
     }
 
     pub fn insert(&self, s: &Sample) -> Result<()> {
@@ -91,6 +112,7 @@ impl Store {
                 s.proc_count as i64,
             ],
         )?;
+        self.maybe_checkpoint();
         Ok(())
     }
 
@@ -115,6 +137,7 @@ impl Store {
                 s.raw,
             ],
         )?;
+        self.maybe_checkpoint();
         Ok(())
     }
 
@@ -359,6 +382,17 @@ mod tests {
                 .unwrap()
                 .starts_with("time,ts,pid,rss_bytes")
         );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn checkpoint_after_interval() {
+        let (store, path) = test_store("checkpoint");
+        let old = Instant::now() - Duration::from_secs(7200);
+        store.last_checkpoint.set(old);
+        store.insert(&sample(100)).unwrap();
+        assert!(store.last_checkpoint.get() > old);
+        assert_eq!(store.latest(1).unwrap()[0].ts, 100);
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
