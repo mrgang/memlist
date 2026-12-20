@@ -4,11 +4,15 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+use crate::jvm::JvmSample;
 use crate::model::Sample;
 
 const COLUMNS: &str = "ts, cpu_pct, cpu_cores, mem_total, mem_used, mem_pct, \
      swap_total, swap_used, load1, load5, load15, \
      disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps, proc_count";
+
+const JVM_COLUMNS: &str = "ts, pid, rss_bytes, young_used_k, old_used_k, old_cap_k, \
+     meta_used_k, meta_cap_k, fgc, fgct, gct, raw";
 
 pub struct Store {
     conn: Connection,
@@ -40,7 +44,23 @@ impl Store {
                  net_rx_bps REAL NOT NULL,
                  net_tx_bps REAL NOT NULL,
                  proc_count INTEGER NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS jvm_samples (
+                 ts INTEGER NOT NULL,
+                 pid INTEGER NOT NULL,
+                 rss_bytes INTEGER NOT NULL,
+                 young_used_k REAL NOT NULL,
+                 old_used_k REAL NOT NULL,
+                 old_cap_k REAL NOT NULL,
+                 meta_used_k REAL NOT NULL,
+                 meta_cap_k REAL NOT NULL,
+                 fgc INTEGER NOT NULL,
+                 fgct REAL NOT NULL,
+                 gct REAL NOT NULL,
+                 raw TEXT NOT NULL,
+                 PRIMARY KEY (ts, pid)
+             );
+             CREATE INDEX IF NOT EXISTS idx_jvm_samples_ts ON jvm_samples(ts);",
         )?;
         Ok(Self { conn })
     }
@@ -72,6 +92,38 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn insert_jvm(&self, s: &JvmSample) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO jvm_samples (
+                 ts, pid, rss_bytes, young_used_k, old_used_k, old_cap_k,
+                 meta_used_k, meta_cap_k, fgc, fgct, gct, raw
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                s.ts,
+                s.pid as i64,
+                s.rss_bytes as i64,
+                s.young_used_k,
+                s.old_used_k,
+                s.old_cap_k,
+                s.meta_used_k,
+                s.meta_cap_k,
+                s.fgc as i64,
+                s.fgct,
+                s.gct,
+                s.raw,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn latest_jvm(&self, limit: usize) -> Result<Vec<JvmSample>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {JVM_COLUMNS} FROM jvm_samples ORDER BY ts DESC, pid LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map(params![limit as i64], map_jvm)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn latest(&self, limit: usize) -> Result<Vec<Sample>> {
@@ -126,6 +178,46 @@ impl Store {
         Ok(samples.len())
     }
 
+    pub fn export_jvm_csv<W: Write>(&self, from: i64, to: i64, out: &mut W) -> Result<usize> {
+        writeln!(
+            out,
+            "time,ts,pid,rss_bytes,young_used_k,old_used_k,old_cap_k,meta_used_k,meta_cap_k,fgc,fgct,gct"
+        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {JVM_COLUMNS} FROM jvm_samples WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts ASC, pid"
+        ))?;
+        let rows = stmt.query_map(params![from, to], map_jvm)?;
+        let mut count = 0usize;
+        for row in rows {
+            let s = row?;
+            let time = chrono::DateTime::from_timestamp(s.ts, 0)
+                .map(|d| {
+                    d.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M:%S")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "{},{},{},{},{:.0},{:.0},{:.0},{:.0},{:.0},{},{},{}",
+                time,
+                s.ts,
+                s.pid,
+                s.rss_bytes,
+                s.young_used_k,
+                s.old_used_k,
+                s.old_cap_k,
+                s.meta_used_k,
+                s.meta_cap_k,
+                s.fgc,
+                s.fgct,
+                s.gct,
+            )?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
     pub fn purge_before(&self, cutoff: i64) -> Result<usize> {
         let n = self
             .conn
@@ -136,6 +228,23 @@ impl Store {
 
 fn fmt_opt(v: Option<f64>) -> String {
     v.map(|x| x.to_string()).unwrap_or_default()
+}
+
+fn map_jvm(row: &Row<'_>) -> rusqlite::Result<JvmSample> {
+    Ok(JvmSample {
+        ts: row.get(0)?,
+        pid: row.get::<_, i64>(1)? as u32,
+        rss_bytes: row.get::<_, i64>(2)? as u64,
+        young_used_k: row.get(3)?,
+        old_used_k: row.get(4)?,
+        old_cap_k: row.get(5)?,
+        meta_used_k: row.get(6)?,
+        meta_cap_k: row.get(7)?,
+        fgc: row.get::<_, i64>(8)? as u64,
+        fgct: row.get(9)?,
+        gct: row.get(10)?,
+        raw: row.get(11)?,
+    })
 }
 
 fn map_sample(row: &Row<'_>) -> rusqlite::Result<Sample> {
@@ -217,6 +326,39 @@ mod tests {
         assert!(text.starts_with("time,ts,cpu_pct"));
         assert_eq!(text.lines().count(), 3);
 
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn insert_query_jvm() {
+        let (store, path) = test_store("jvm");
+        let sample = JvmSample {
+            ts: 100,
+            pid: 8,
+            rss_bytes: 1024,
+            young_used_k: 10.0,
+            old_used_k: 20.0,
+            old_cap_k: 100.0,
+            meta_used_k: 5.0,
+            meta_cap_k: 50.0,
+            fgc: 2,
+            fgct: 0.5,
+            gct: 1.5,
+            raw: "jstat".to_string(),
+        };
+        store.insert_jvm(&sample).unwrap();
+        let rows = store.latest_jvm(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].pid, 8);
+        assert_eq!(rows[0].old_used_k, 20.0);
+        assert_eq!(rows[0].fgc, 2);
+        let mut buf = Vec::new();
+        assert_eq!(store.export_jvm_csv(0, 200, &mut buf).unwrap(), 1);
+        assert!(
+            String::from_utf8(buf)
+                .unwrap()
+                .starts_with("time,ts,pid,rss_bytes")
+        );
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

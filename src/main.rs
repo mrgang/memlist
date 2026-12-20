@@ -1,4 +1,5 @@
 mod collector;
+mod jvm;
 mod model;
 mod store;
 
@@ -66,6 +67,45 @@ enum Command {
         #[arg(long)]
         db: Option<PathBuf>,
     },
+    /// 采样 Java 进程 JVM 状态（需目标机器安装 JDK 的 jstat/jcmd）
+    Jvm {
+        /// 只采样一次就退出
+        #[arg(long)]
+        once: bool,
+        /// 指定 Java 进程 PID，默认自动发现所有 java 进程
+        #[arg(long)]
+        pid: Option<u32>,
+        /// 采样间隔（秒），默认 60
+        #[arg(long, default_value_t = 60)]
+        interval: u64,
+        /// 数据库路径，默认与可执行文件同目录的 memlist.db
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// 导出 JVM 采样 CSV，用于和系统内存曲线对照
+    JvmExport {
+        /// 起始时间，YYYY-MM-DD 或 unix 秒
+        #[arg(long)]
+        from: String,
+        /// 结束时间，YYYY-MM-DD 或 unix 秒
+        #[arg(long)]
+        to: String,
+        /// 输出 CSV 文件路径
+        #[arg(short, long)]
+        out: PathBuf,
+        /// 数据库路径，默认与可执行文件同目录的 memlist.db
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// 查看最近 N 条 JVM 采样（老年代/元空间/FGC 与系统内存对照）
+    JvmLog {
+        /// 显示的记录条数
+        #[arg(short, long = "lines", default_value_t = 20)]
+        n: usize,
+        /// 数据库路径，默认与可执行文件同目录的 memlist.db
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
     /// 生成后台自启配置（不自动加载）
     Install {
         /// 采样间隔（秒），默认 60
@@ -85,6 +125,14 @@ fn main() -> Result<()> {
         Command::Status { n, db } => status(n, db),
         Command::Export { from, to, out, db } => export(&from, &to, &out, db),
         Command::Clean { retain_days, db } => clean(retain_days, db),
+        Command::Jvm {
+            once,
+            pid,
+            interval,
+            db,
+        } => jvm(once, pid, interval, db),
+        Command::JvmLog { n, db } => jvm_log(n, db),
+        Command::JvmExport { from, to, out, db } => jvm_export(&from, &to, &out, db),
         Command::Install { interval, db } => install(interval, db),
     }
 }
@@ -206,6 +254,110 @@ fn clean(retain_days: u64, db: Option<PathBuf>) -> Result<()> {
     let cutoff = unix_now() as i64 - retain_days as i64 * 86400;
     let n = store.purge_before(cutoff)?;
     println!("已删除 {} 条早于 {} 天的记录", n, retain_days);
+    Ok(())
+}
+
+fn jvm(once: bool, pid: Option<u32>, interval: u64, db: Option<PathBuf>) -> Result<()> {
+    let path = db_path(db)?;
+    let store = Store::open(&path)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
+    log::info!("JVM 采样间隔 {}s，数据库 {}", interval, path.display());
+
+    loop {
+        let ts = unix_now() as i64;
+        let t = chrono::DateTime::from_timestamp(ts, 0)
+            .map(|d| {
+                d.with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        let pids = match pid {
+            Some(p) => vec![p],
+            None => jvm::discover_java_pids()?,
+        };
+        if pids.is_empty() {
+            log::warn!("未发现 java 进程");
+        }
+        for p in pids {
+            match jvm::collect(ts, p) {
+                Ok(s) => {
+                    store.insert_jvm(&s)?;
+                    println!(
+                        "{} pid={:<6} rss={:>6.0}M old={:>6.0}/{:.0}M meta={:>5.0}M FGC={:<4} FGCT={:.2}s",
+                        t,
+                        s.pid,
+                        s.rss_bytes as f64 / 1024.0 / 1024.0,
+                        kib(s.old_used_k),
+                        kib(s.old_cap_k),
+                        kib(s.meta_used_k),
+                        s.fgc,
+                        s.fgct,
+                    );
+                }
+                Err(e) => log::warn!("pid {p} 采样失败: {e:#}"),
+            }
+        }
+        if once || stop.load(Ordering::SeqCst) {
+            break;
+        }
+        sleep_until(Duration::from_secs(interval), &stop);
+    }
+    Ok(())
+}
+
+fn jvm_log(n: usize, db: Option<PathBuf>) -> Result<()> {
+    let path = db_path(db)?;
+    if !path.exists() {
+        bail!("数据库不存在: {}，先运行 memlist jvm", path.display());
+    }
+    let store = Store::open(&path)?;
+    let rows = store.latest_jvm(n)?;
+    println!(
+        "{:<19} {:>7} {:>9} {:>18} {:>10} {:>6} {:>10}",
+        "time", "pid", "rss_M", "old_used/cap_M", "meta_M", "fgc", "fgct_s"
+    );
+    for s in rows {
+        let t = chrono::DateTime::from_timestamp(s.ts, 0)
+            .map(|d| {
+                d.with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        println!(
+            "{:<19} {:>7} {:>9.0} {:>18} {:>10.0} {:>6} {:>10.2}",
+            t,
+            s.pid,
+            s.rss_bytes as f64 / 1024.0 / 1024.0,
+            format!("{:.0}/{:.0}", kib(s.old_used_k), kib(s.old_cap_k)),
+            kib(s.meta_used_k),
+            s.fgc,
+            s.fgct,
+        );
+    }
+    Ok(())
+}
+
+fn jvm_export(from: &str, to: &str, out: &Path, db: Option<PathBuf>) -> Result<()> {
+    let path = db_path(db)?;
+    if !path.exists() {
+        bail!("数据库不存在: {}", path.display());
+    }
+    let store = Store::open(&path)?;
+    let start = parse_boundary(from, false)?;
+    let end = parse_boundary(to, true)?;
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::File::create(out)?;
+    let n = store.export_jvm_csv(start, end, &mut file)?;
+    file.flush()?;
+    println!("已导出 {} 条 JVM 记录到 {}", n, out.display());
     Ok(())
 }
 
@@ -349,6 +501,10 @@ fn parse_boundary(s: &str, end: bool) -> Result<i64> {
 
 fn mib(bytes: u64) -> String {
     format!("{:.0}M", bytes as f64 / 1024.0 / 1024.0)
+}
+
+fn kib(kb: f64) -> f64 {
+    kb / 1024.0
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
