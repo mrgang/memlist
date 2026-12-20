@@ -37,6 +37,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release binary
+        if: runner.os != 'Windows'
+        run: cargo build --locked --release
+      # Windows Server 2012 没有 UCRT，必须静态链接 CRT 并限制子系统版本为 6.2
+      - name: Build release binary (Windows Server 2012)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static -C link-arg=/SUBSYSTEM:CONSOLE,6.2
         run: cargo build --locked --release
       - name: Package Unix binary
         if: runner.os != 'Windows'
